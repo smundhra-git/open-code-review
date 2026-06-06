@@ -10,15 +10,16 @@ import (
 // Template holds the native agent task template configuration.
 // Mirrors NativeAgentTemplate from the Java implementation, loaded via JSON at runtime.
 type Template struct {
-	MainTask              LlmConversation  `json:"MAIN_TASK"`
-	PlanTask              *LlmConversation `json:"PLAN_TASK,omitempty"`
-	MemoryCompressionTask LlmConversation  `json:"MEMORY_COMPRESSION_TASK"`
-	MaxTokens             int              `json:"MAX_TOKENS"`
-	ToolRequestWaitTimeMs int              `json:"TOOL_REQUEST_WAIT_TIME_MS"`
-	MaxToolRequestTimes   int              `json:"MAX_TOOL_REQUEST_TIMES"`
-	MaxSubtaskExecMinutes int              `json:"MAX_SUBTASK_EXECUTION_TIME_MINUTES"`
-	PlanModeLineThreshold int              `json:"PLAN_MODE_LINE_THRESHOLD"`
-	ReLocationTask        *LlmConversation `json:"RE_LOCATION_TASK,omitempty"`
+	MainTask                LlmConversation  `json:"MAIN_TASK"`
+	PlanTask                *LlmConversation `json:"PLAN_TASK,omitempty"`
+	MemoryCompressionTask   LlmConversation  `json:"MEMORY_COMPRESSION_TASK"`
+	PriorContextSummaryTask *LlmConversation `json:"PRIOR_CONTEXT_SUMMARY_TASK,omitempty"`
+	MaxTokens               int              `json:"MAX_TOKENS"`
+	ToolRequestWaitTimeMs   int              `json:"TOOL_REQUEST_WAIT_TIME_MS"`
+	MaxToolRequestTimes     int              `json:"MAX_TOOL_REQUEST_TIMES"`
+	MaxSubtaskExecMinutes   int              `json:"MAX_SUBTASK_EXECUTION_TIME_MINUTES"`
+	PlanModeLineThreshold   int              `json:"PLAN_MODE_LINE_THRESHOLD"`
+	ReLocationTask          *LlmConversation `json:"RE_LOCATION_TASK,omitempty"`
 }
 
 //go:embed task_template.json
