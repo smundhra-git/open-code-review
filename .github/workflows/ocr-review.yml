@@ -86,6 +86,59 @@ jobs:
           ocr config set llm.use_anthropic ${{ secrets.OCR_LLM_USE_ANTHROPIC }}
           ocr config set llm.extra_body '{"thinking": {"type": "disabled"}}'
 
+      - name: Collect PR prior context
+        id: prior-context
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const prNumber = context.issue.number;
+            let contextParts = [];
+
+            // Collect PR review comments
+            try {
+              const reviewComments = await github.paginate(
+                github.rest.pulls.listReviewComments,
+                { owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber }
+              );
+              for (const rc of reviewComments) {
+                if (!rc.body) continue;
+                let entry = `[Review Comment] @${rc.user.login} on ${rc.path}`;
+                if (rc.line) entry += `:${rc.line}`;
+                entry += `\n${rc.body}`;
+                contextParts.push(entry);
+              }
+            } catch (e) {
+              console.log('Failed to fetch review comments:', e.message);
+            }
+
+            // Collect PR issue comments
+            try {
+              const issueComments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber }
+              );
+              for (const ic of issueComments) {
+                if (!ic.body) continue;
+                // Skip trigger comments
+                if (ic.body.startsWith('/open-code-review') || ic.body.startsWith('@open-code-review')) continue;
+                contextParts.push(`[Discussion] @${ic.user.login}\n${ic.body}`);
+              }
+            } catch (e) {
+              console.log('Failed to fetch issue comments:', e.message);
+            }
+
+            // Write to file (even if empty — OCR only reads it when --prior-context is passed)
+            const contextFile = '/tmp/ocr-prior-context.txt';
+            if (contextParts.length > 0) {
+              fs.writeFileSync(contextFile, contextParts.join('\n\n---\n\n'));
+              core.setOutput('has_context', 'true');
+            } else {
+              fs.writeFileSync(contextFile, '');
+              core.setOutput('has_context', 'false');
+            }
+
       - name: Run OpenCodeReview
         id: review
         run: |
@@ -102,17 +155,24 @@ jobs:
 
           echo "Reviewing PR: ${HEAD_SHA} against origin/${BASE_REF}"
 
+          # Build OCR command with optional prior context
+          OCR_ARGS=(--from "origin/${BASE_REF}" --to "${HEAD_SHA}" --format json)
+          if [ "${{ steps.prior-context.outputs.has_context }}" = "true" ]; then
+            OCR_ARGS+=(--prior-context /tmp/ocr-prior-context.txt)
+            echo "Including prior PR discussion context"
+          fi
+
           # Run OCR in range mode with JSON output
-          ocr review \
-            --from "origin/${BASE_REF}" \
-            --to "${HEAD_SHA}" \
-            --format json \
+          ocr review "${OCR_ARGS[@]}" \
             > /tmp/ocr-result.json 2>/tmp/ocr-stderr.log || true
 
           echo "OCR review completed. Output:"
           cat /tmp/ocr-result.json
           echo "OCR review completed. Error log:"
           cat /tmp/ocr-stderr.log
+
+          # Clean up temp files
+          rm -f /tmp/ocr-prior-context.txt
 
       - name: Post review comments to PR
         uses: actions/github-script@v7

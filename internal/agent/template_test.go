@@ -56,6 +56,68 @@ func TestStripEmptyPlanBlock(t *testing.T) {
 	}
 }
 
+func TestStripEmptyPriorContextBlock(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "english template wrapper is removed",
+			input: "header\n### Prior Discussion Summary (Optional)\n{{prior_context_summary}}\n\ntail",
+			want:  "header\ntail",
+		},
+		{
+			name:  "english template wrapper without trailing blank line is removed",
+			input: "header\n### Prior Discussion Summary (Optional)\n{{prior_context_summary}}\ntail",
+			want:  "header\ntail",
+		},
+		{
+			name:  "chinese template wrapper is removed",
+			input: "header\n### 先前讨论摘要\n{{prior_context_summary}}\n\ntail",
+			want:  "header\ntail",
+		},
+		{
+			name:  "no wrapper present is a no-op",
+			input: "no prior context block here\njust text",
+			want:  "no prior context block here\njust text",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := stripEmptyPriorContextBlock(tt.input)
+			if got != tt.want {
+				t.Errorf("stripEmptyPriorContextBlock() = %q, want %q", got, tt.want)
+			}
+			if strings.Contains(got, "{{prior_context_summary}}") {
+				t.Errorf("stripEmptyPriorContextBlock() left literal {{prior_context_summary}} in output: %q", got)
+			}
+		})
+	}
+}
+
+func TestStripEmptyPriorContextBlock_IntegrationWithReplaceAll(t *testing.T) {
+	template := "header\n### Prior Discussion Summary (Optional)\n{{prior_context_summary}}\n\ntail"
+
+	// Phase 1: strip (token must be present for regex to match)
+	stripped := stripEmptyPriorContextBlock(template)
+
+	// Phase 2: replace (no-op since token should already be consumed)
+	final := strings.ReplaceAll(stripped, "{{prior_context_summary}}", "")
+
+	want := "header\ntail"
+	if final != want {
+		t.Errorf("stripEmptyPriorContextBlock integration:\n  got:  %q\n  want: %q", final, want)
+	}
+	if strings.Contains(final, "{{prior_context_summary}}") {
+		t.Errorf("literal {{prior_context_summary}} leaked: %q", final)
+	}
+	if strings.Contains(final, "Prior Discussion Summary") {
+		t.Errorf("dangling Prior Discussion Summary header retained: %q", final)
+	}
+}
+
 func TestStripEmptyPlanBlock_IntegrationWithReplaceAll(t *testing.T) {
 	// Regression: validate the executeSubtask call-site flow — the wrapper
 	// passes through stripEmptyPlanBlock first (token still present), then

@@ -105,6 +105,19 @@ func runReview(args []string) error {
 	}
 	tools := buildToolRegistry(collector, fileReader)
 
+	const maxPriorContextBytes = 512 * 1024 // 512 KB
+	var priorContext string
+	if opts.priorContext != "" {
+		data, err := os.ReadFile(opts.priorContext)
+		if err != nil {
+			return fmt.Errorf("read prior context file: %w", err)
+		}
+		if len(data) > maxPriorContextBytes {
+			data = data[:maxPriorContextBytes]
+		}
+		priorContext = string(data)
+	}
+
 	ag := agent.New(agent.Args{
 		RepoDir:               repoDir,
 		From:                  opts.from,
@@ -123,6 +136,7 @@ func runReview(args []string) error {
 		ConcurrentTaskTimeout: opts.perFileTimeout,
 		Model:                 model,
 		Background:            opts.background,
+		PriorContext:          priorContext,
 		GitRunner:             gitRunner,
 	})
 

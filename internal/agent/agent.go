@@ -34,6 +34,12 @@ import (
 var planBlockPattern = regexp.MustCompile(
 	`(?m)^### [^\n]*(?:Review Plan|审查计划)[^\n]*\n\{\{plan_guidance\}\}\n\n?`)
 
+// priorContextBlockPattern matches the "### Prior Discussion Summary (Optional)"
+// wrapper around {{prior_context_summary}} so it can be stripped when no prior
+// context was provided.
+var priorContextBlockPattern = regexp.MustCompile(
+	`(?m)^### [^\n]*(?:Prior Discussion Summary|先前讨论摘要)[^\n]*\n\{\{prior_context_summary\}\}\n\n?`)
+
 // stripEmptyPlanBlock removes the "### Review Plan …\n{{plan_guidance}}\n\n"
 // wrapper from a MAIN_TASK user message when the plan phase produced no
 // guidance. The previous implementation hard-coded a single Chinese literal,
@@ -43,6 +49,12 @@ var planBlockPattern = regexp.MustCompile(
 // failed. Strip is a no-op when the wrapper is absent.
 func stripEmptyPlanBlock(content string) string {
 	return planBlockPattern.ReplaceAllString(content, "")
+}
+
+// stripEmptyPriorContextBlock removes the prior context section wrapper when
+// no prior context summary is available.
+func stripEmptyPriorContextBlock(content string) string {
+	return priorContextBlockPattern.ReplaceAllString(content, "")
 }
 
 // Args holds all dependencies and configuration needed to run a review session.
@@ -108,6 +120,12 @@ type Args struct {
 	// injected into plan and main_task prompts via {{requirement_background}}.
 	Background string
 
+	// PriorContext is optional prior PR discussion/feedback text.
+	// When non-empty, it is summarized via PRIOR_CONTEXT_SUMMARY_TASK before
+	// the per-file review loop, and the summary is injected into main_task
+	// prompts via {{prior_context_summary}}.
+	PriorContext string
+
 	// Model is the user-configured model name used as fallback when
 	// template phases (plan/memory_compression) don't specify one.
 	Model string
@@ -164,11 +182,12 @@ type Agent struct {
 	totalDeletions        int64
 	currentDate           string
 	session               *session.SessionHistory
-	totalInputTokens      int64 // accumulated input/prompt tokens, accessed atomically
-	totalOutputTokens     int64 // accumulated completion tokens, accessed atomically
-	totalCacheReadTokens  int64 // accumulated cache read tokens, accessed atomically
-	totalCacheWriteTokens int64 // accumulated cache write tokens, accessed atomically
-	subtaskFailed         int64 // count of failed subtasks, accessed atomically
+	priorContextSummary   string // summarized prior discussion, injected into per-file prompts
+	totalInputTokens      int64  // accumulated input/prompt tokens, accessed atomically
+	totalOutputTokens     int64  // accumulated completion tokens, accessed atomically
+	totalCacheReadTokens  int64  // accumulated cache read tokens, accessed atomically
+	totalCacheWriteTokens int64  // accumulated cache write tokens, accessed atomically
+	subtaskFailed         int64  // count of failed subtasks, accessed atomically
 	warningsMu            sync.Mutex
 	warnings              []AgentWarning
 	compressionMu         sync.Mutex
@@ -293,7 +312,19 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	// Record file count metric.
 	telemetry.RecordFilesReviewed(ctx, int64(reviewCount))
 
-	// Step 2: Dispatch per-file subtasks concurrently
+	// Step 2: Summarize prior context (if provided)
+	if a.args.PriorContext != "" {
+		summary, err := a.summarizePriorContext(ctx)
+		if err != nil {
+			fmt.Fprintf(stdout.Writer(), "[ocr] Prior context summarization failed: %v (continuing without prior context)\n", err)
+			telemetry.Eventf(ctx, "prior_context.failed", err.Error())
+		} else {
+			a.priorContextSummary = summary
+			fmt.Fprintln(stdout.Writer(), "[ocr] Prior context summarized successfully")
+		}
+	}
+
+	// Step 3: Dispatch per-file subtasks concurrently
 	comments, err := a.dispatchSubtasks(ctx)
 	if len(comments) > 0 {
 		telemetry.RecordCommentsGenerated(ctx, int64(len(comments)))
@@ -563,6 +594,10 @@ func (a *Agent) executeSubtask(ctx context.Context, d model.Diff) error {
 			content = stripEmptyPlanBlock(content)
 		}
 		content = strings.ReplaceAll(content, "{{plan_guidance}}", planResult)
+		if a.priorContextSummary == "" {
+			content = stripEmptyPriorContextBlock(content)
+		}
+		content = strings.ReplaceAll(content, "{{prior_context_summary}}", a.priorContextSummary)
 		messages = append(messages, llm.NewTextMessage(m.Role, content))
 	}
 
@@ -702,6 +737,47 @@ func (a *Agent) extFromPath(path string) string {
 		return ""
 	}
 	return strings.ToLower(basename[dot:])
+}
+
+// summarizePriorContext sends the raw prior context text through the
+// PRIOR_CONTEXT_SUMMARY_TASK template to produce a concise summary.
+func (a *Agent) summarizePriorContext(ctx context.Context) (string, error) {
+	ctx, span := telemetry.StartSpan(ctx, "prior_context.summarize")
+	defer span.End()
+
+	pt := a.args.Template.PriorContextSummaryTask
+	if pt == nil || len(pt.Messages) == 0 {
+		// No template configured — use raw prior context as-is.
+		return a.args.PriorContext, nil
+	}
+
+	messages := make([]llm.Message, 0, len(pt.Messages))
+	for _, m := range pt.Messages {
+		content := strings.ReplaceAll(m.Content, "{{prior_context}}", a.args.PriorContext)
+		messages = append(messages, llm.NewTextMessage(m.Role, content))
+	}
+
+	fs := a.session.GetOrCreateFileSession("__prior_context__")
+	rec := fs.AppendTaskRecord(session.PriorContextSummaryTask, messages)
+	startTime := time.Now()
+
+	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
+		Model:     a.args.Model,
+		Messages:  messages,
+		MaxTokens: a.args.Template.MaxTokens,
+	})
+	if err != nil {
+		rec.SetError(err, time.Since(startTime))
+		return "", fmt.Errorf("prior context summarization request: %w", err)
+	}
+	rec.SetResponse(resp, time.Since(startTime))
+	if resp.Usage != nil {
+		atomic.AddInt64(&a.totalInputTokens, resp.Usage.PromptTokens)
+		atomic.AddInt64(&a.totalOutputTokens, resp.Usage.CompletionTokens)
+		atomic.AddInt64(&a.totalCacheReadTokens, resp.Usage.CacheReadTokens)
+		atomic.AddInt64(&a.totalCacheWriteTokens, resp.Usage.CacheWriteTokens)
+	}
+	return resp.Content(), nil
 }
 
 // executePlanPhase runs the plan task for a single file, sending template messages
